@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+data/
+uploads/
+public/uploads/
+backups/
+public_backup_/
+*.rar
+*.bak
+*.bak.*
+*.log
