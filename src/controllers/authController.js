@@ -616,7 +616,6 @@ class AuthController {
 
       const responseWithOptionalLink = {
         ...genericSuccessResponse,
-        resetToken,
         ...(canReturnResetLinkInResponse() ? { resetLink } : {})
       };
 
