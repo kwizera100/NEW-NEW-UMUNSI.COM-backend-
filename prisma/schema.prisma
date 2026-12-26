@@ -259,3 +259,98 @@ model Comment {
   @@index([isApproved])
   @@map("comments")
 }
+
+// ---- Direct-to-Fan (D2F) music pre-sales ----
+
+model D2fArtist {
+  id                String    @id @default(cuid())
+  userId            String?   @unique
+  stageName         String
+  slug              String    @unique
+  bio               String?
+  photoUrl          String?
+  status            String    @default("PENDING")
+  pinHash           String?
+  pinFailedAttempts Int       @default(0)
+  pinLockedUntil    DateTime?
+  createdById       String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  releases    D2fRelease[]
+  purchases   D2fPurchase[]
+  withdrawals D2fWithdrawal[]
+
+  @@index([status])
+  @@map("d2f_artists")
+}
+
+model D2fRelease {
+  id             String    @id @default(cuid())
+  artistId       String
+  title          String
+  slug           String
+  description    String?
+  mediaType      String
+  coverUrl       String
+  mediaFile      String?
+  mediaMime      String?
+  mediaSize      Int       @default(0)
+  priceRwf       Int
+  presaleEndsAt  DateTime
+  externalUrl    String?
+  status         String    @default("LIVE")
+  mediaDeletedAt DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  artist    D2fArtist     @relation(fields: [artistId], references: [id], onDelete: Restrict)
+  purchases D2fPurchase[]
+
+  @@unique([artistId, slug])
+  @@index([presaleEndsAt])
+  @@map("d2f_releases")
+}
+
+model D2fPurchase {
+  id            String    @id @default(cuid())
+  releaseId     String
+  artistId      String
+  msisdn        String
+  amount        Int
+  artistShare   Int
+  platformShare Int
+  status        String    @default("PENDING")
+  referenceId   String    @unique
+  providerTxId  String?
+  paidAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  release D2fRelease @relation(fields: [releaseId], references: [id], onDelete: Restrict)
+  artist  D2fArtist  @relation(fields: [artistId], references: [id], onDelete: Restrict)
+
+  @@index([artistId, status])
+  @@index([releaseId, msisdn])
+  @@index([status, createdAt])
+  @@map("d2f_purchases")
+}
+
+model D2fWithdrawal {
+  id           String    @id @default(cuid())
+  artistId     String
+  msisdn       String
+  accountName  String
+  amount       Int
+  status       String    @default("PENDING")
+  note         String?
+  requestedAt  DateTime  @default(now())
+  resolvedAt   DateTime?
+  resolvedById String?
+
+  artist D2fArtist @relation(fields: [artistId], references: [id], onDelete: Restrict)
+
+  @@index([artistId, status])
+  @@index([status])
+  @@map("d2f_withdrawals")
+}

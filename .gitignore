@@ -10,3 +10,4 @@ public_backup_/
 *.bak
 *.bak.*
 *.log
+private/

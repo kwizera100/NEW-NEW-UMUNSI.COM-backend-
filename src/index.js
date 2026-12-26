@@ -24,6 +24,7 @@ const commentsRoutes = require('./routes/comments');
 const paymentsConfigRoutes = require('./routes/payments-config');
 const settingsRoutes = require('./routes/settings');
 const tipsRoutes = require('./routes/tips');
+const d2f = require('./routes/d2f');
 const { authenticateToken } = require('./middleware/auth');
 const { startWeeklyNewsScheduler } = require('./utils/weeklyNewsDigest');
 const { DEFAULT_MESSAGE, getMaintenanceState } = require('./utils/maintenance');
@@ -426,6 +427,7 @@ app.use('/api/comments', commentsRoutes);
 app.use('/api/payment', paymentsConfigRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/tips', tipsRoutes);
+app.use('/api/d2f', d2f.router);
 
 // Dynamic metadata for article sharing previews
 app.get(['/post/:slug', '/article/:id'], async (req, res, next) => {
@@ -542,6 +544,7 @@ async function startServer() {
           console.log(`📊 Environment: ${process.env.NODE_ENV}`);
           console.log(`🔗 Health check: http://localhost:${port}/api/health`);
           startWeeklyNewsScheduler();
+          d2f.startD2fScheduler();
           resolve(server);
         });
         
