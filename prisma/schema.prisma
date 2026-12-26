@@ -373,3 +373,56 @@ model D2fTrack {
   @@index([releaseId])
   @@map("d2f_tracks")
 }
+
+model D2fStory {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  title       String
+  writer      String   @default("")
+  place       String   @default("")
+  description String   @default("")
+  coverImage  String   @default("")
+  priceRwf    Int      @default(0)
+  published   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  episodes  D2fStoryEpisode[]
+  purchases D2fStoryPurchase[]
+
+  @@index([published])
+  @@map("d2f_stories")
+}
+
+model D2fStoryEpisode {
+  id        String   @id @default(cuid())
+  storyId   String
+  position  Int
+  title     String   @default("")
+  body      String   @default("")
+  isFree    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  story D2fStory @relation(fields: [storyId], references: [id], onDelete: Cascade)
+
+  @@unique([storyId, position])
+  @@map("d2f_story_episodes")
+}
+
+model D2fStoryPurchase {
+  id           String    @id @default(cuid())
+  storyId      String
+  msisdn       String
+  amount       Int
+  status       String    @default("PENDING")
+  referenceId  String    @unique
+  providerTxId String?
+  paidAt       DateTime?
+  createdAt    DateTime  @default(now())
+
+  story D2fStory @relation(fields: [storyId], references: [id], onDelete: Cascade)
+
+  @@index([storyId, msisdn])
+  @@map("d2f_story_purchases")
+}
+

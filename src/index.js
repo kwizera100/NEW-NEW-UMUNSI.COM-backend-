@@ -25,6 +25,7 @@ const paymentsConfigRoutes = require('./routes/payments-config');
 const settingsRoutes = require('./routes/settings');
 const tipsRoutes = require('./routes/tips');
 const d2f = require('./routes/d2f');
+const storiesRoutes = require('./routes/stories');
 const { authenticateToken } = require('./middleware/auth');
 const { startWeeklyNewsScheduler } = require('./utils/weeklyNewsDigest');
 const { DEFAULT_MESSAGE, getMaintenanceState } = require('./utils/maintenance');
@@ -428,6 +429,7 @@ app.use('/api/payment', paymentsConfigRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/tips', tipsRoutes);
 app.use('/api/d2f', d2f.router);
+app.use('/api/stories', storiesRoutes.router);
 
 // Dynamic metadata for article sharing previews
 app.get(['/post/:slug', '/article/:id'], async (req, res, next) => {
