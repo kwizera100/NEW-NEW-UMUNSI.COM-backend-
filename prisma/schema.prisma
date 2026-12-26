@@ -308,6 +308,7 @@ model D2fRelease {
 
   artist    D2fArtist     @relation(fields: [artistId], references: [id], onDelete: Restrict)
   purchases D2fPurchase[]
+  tracks    D2fTrack[]
 
   @@unique([artistId, slug])
   @@index([presaleEndsAt])
@@ -355,4 +356,20 @@ model D2fWithdrawal {
   @@index([artistId, status])
   @@index([status])
   @@map("d2f_withdrawals")
+}
+
+model D2fTrack {
+  id        String   @id @default(cuid())
+  releaseId String
+  title     String
+  mediaFile String   @default("")
+  mediaMime String?
+  mediaSize Int      @default(0)
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  release D2fRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+
+  @@index([releaseId])
+  @@map("d2f_tracks")
 }

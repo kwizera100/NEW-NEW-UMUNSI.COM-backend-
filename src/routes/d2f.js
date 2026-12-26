@@ -126,8 +126,14 @@ function mediaPath(file) {
 const receiptCode = (purchaseId) =>
   crypto.createHmac('sha256', SECRET).update(`receipt:${purchaseId}`).digest('hex').slice(0, 8).toUpperCase();
 
+const trackCountOf = (release) =>
+  release.trackCount ?? release._count?.tracks ?? (release.tracks ? release.tracks.length : 0);
+
 const isAvailable = (release) =>
-  release.status === 'LIVE' && Boolean(release.mediaFile) && new Date(release.presaleEndsAt).getTime() > Date.now();
+  release.status === 'LIVE' &&
+  !release.mediaDeletedAt &&
+  (Boolean(release.mediaFile) || trackCountOf(release) > 0) &&
+  new Date(release.presaleEndsAt).getTime() > Date.now();
 
 const publicRelease = (r) => ({
   id: r.id,
@@ -136,6 +142,8 @@ const publicRelease = (r) => ({
   description: r.description || '',
   mediaType: r.mediaType,
   releaseKind: r.releaseKind || 'SINGLE',
+  trackCount: trackCountOf(r),
+  tracks: (r.tracks || []).map((t) => ({ id: t.id, title: t.title, position: t.position })),
   coverUrl: r.coverUrl,
   priceRwf: r.priceRwf,
   presaleEndsAt: r.presaleEndsAt,
@@ -462,19 +470,66 @@ async function createRelease(artist, body, actor) {
   if (!isOwnImageUrl(coverUrl)) throw new HttpError(400, 'Upload the cover art');
   const externalUrl = validateExternalUrl(body.externalUrl);
 
-  const meta = await readMeta(body.mediaUploadId, actor.id);
-  if (!meta.done || meta.kind !== mediaType.toLowerCase()) {
-    throw new HttpError(400, `Upload the full ${mediaType.toLowerCase()} file first`);
+  if (releaseKind === 'SINGLE') {
+    const meta = await readMeta(body.mediaUploadId, actor.id);
+    if (!meta.done || meta.kind !== mediaType.toLowerCase()) {
+      throw new HttpError(400, `Upload the full ${mediaType.toLowerCase()} file first`);
+    }
+
+    await ensureDirs();
+    const mediaFile = `${crypto.randomBytes(16).toString('hex')}.${meta.ext}`;
+    await fsp.rename(partFile(meta.id), path.join(MEDIA_DIR, mediaFile));
+    await fsp.unlink(metaFile(meta.id)).catch(() => null);
+
+    try {
+      const slug = await uniqueReleaseSlug(artist.id, title);
+      return await prisma.d2fRelease.create({
+        data: {
+          artistId: artist.id,
+          title,
+          slug,
+          description,
+          mediaType,
+          releaseKind,
+          coverUrl,
+          mediaFile,
+          mediaMime: meta.mime,
+          mediaSize: meta.size,
+          priceRwf,
+          presaleEndsAt,
+          externalUrl,
+          status: 'LIVE',
+          createdById: actor.id,
+        },
+      });
+    } catch (error) {
+      await fsp.unlink(path.join(MEDIA_DIR, mediaFile)).catch(() => null);
+      throw error;
+    }
+  }
+
+  // EP / Album — one uploaded file per track.
+  const trackInputs = Array.isArray(body.tracks) ? body.tracks : [];
+  const [minTracks, maxTracks] = releaseKind === 'EP' ? [3, 10] : [4, 40];
+  if (trackInputs.length < minTracks || trackInputs.length > maxTracks) {
+    throw new HttpError(400, releaseKind === 'EP' ? 'An EP needs 3 to 10 tracks' : 'An album needs 4 to 40 tracks');
+  }
+  const metas = [];
+  for (const [i, input] of trackInputs.entries()) {
+    const trackTitle = str(input && input.title, 120);
+    if (!trackTitle) throw new HttpError(400, `Track ${i + 1} needs a title`);
+    const meta = await readMeta(input && input.uploadId, actor.id);
+    if (!meta.done || meta.kind !== mediaType.toLowerCase()) {
+      throw new HttpError(400, `Upload the file for track ${i + 1} (${trackTitle}) first`);
+    }
+    metas.push({ meta, title: trackTitle });
   }
 
   await ensureDirs();
-  const mediaFile = `${crypto.randomBytes(16).toString('hex')}.${meta.ext}`;
-  await fsp.rename(partFile(meta.id), path.join(MEDIA_DIR, mediaFile));
-  await fsp.unlink(metaFile(meta.id)).catch(() => null);
-
+  const moved = [];
   try {
     const slug = await uniqueReleaseSlug(artist.id, title);
-    return await prisma.d2fRelease.create({
+    const release = await prisma.d2fRelease.create({
       data: {
         artistId: artist.id,
         title,
@@ -483,9 +538,9 @@ async function createRelease(artist, body, actor) {
         mediaType,
         releaseKind,
         coverUrl,
-        mediaFile,
-        mediaMime: meta.mime,
-        mediaSize: meta.size,
+        mediaFile: null,
+        mediaMime: null,
+        mediaSize: 0,
         priceRwf,
         presaleEndsAt,
         externalUrl,
@@ -493,8 +548,18 @@ async function createRelease(artist, body, actor) {
         createdById: actor.id,
       },
     });
+    for (const [i, { meta, title: trackTitle }] of metas.entries()) {
+      const file = `${crypto.randomBytes(16).toString('hex')}.${meta.ext}`;
+      await fsp.rename(partFile(meta.id), path.join(MEDIA_DIR, file));
+      moved.push(file);
+      await fsp.unlink(metaFile(meta.id)).catch(() => null);
+      await prisma.d2fTrack.create({
+        data: { releaseId: release.id, title: trackTitle, mediaFile: file, mediaMime: meta.mime, mediaSize: meta.size, position: i },
+      });
+    }
+    return release;
   } catch (error) {
-    await fsp.unlink(path.join(MEDIA_DIR, mediaFile)).catch(() => null);
+    for (const file of moved) await fsp.unlink(path.join(MEDIA_DIR, file)).catch(() => null);
     throw error;
   }
 }
@@ -502,6 +567,13 @@ async function createRelease(artist, body, actor) {
 async function removeMedia(release) {
   const file = mediaPath(release.mediaFile);
   if (file) await fsp.unlink(file).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+  const tracks = await prisma.d2fTrack.findMany({ where: { releaseId: release.id, mediaFile: { not: '' } } });
+  for (const track of tracks) {
+    await fsp.unlink(path.join(MEDIA_DIR, track.mediaFile)).catch(() => null);
+  }
+  if (tracks.length) {
+    await prisma.d2fTrack.updateMany({ where: { releaseId: release.id }, data: { mediaFile: '' } });
+  }
   return prisma.d2fRelease.update({
     where: { id: release.id },
     data: { mediaFile: null, mediaDeletedAt: new Date() },
@@ -515,13 +587,13 @@ router.get('/public/releases', h(async (req, res) => {
   const releases = await prisma.d2fRelease.findMany({
     where: {
       status: 'LIVE',
-      mediaFile: { not: null },
       presaleEndsAt: { gt: new Date() },
       artist: { status: 'APPROVED' },
+      OR: [{ mediaFile: { not: null } }, { tracks: { some: { mediaFile: { not: '' } } } }],
     },
     orderBy: { createdAt: 'desc' },
     take: 100,
-    include: { artist: { select: { stageName: true, slug: true, photoUrl: true } } },
+    include: { artist: { select: { stageName: true, slug: true, photoUrl: true } }, _count: { select: { tracks: true } } },
   });
   res.json({
     success: true,
@@ -541,6 +613,7 @@ router.get('/public/page/:artistSlug/:songSlug', h(async (req, res) => {
   if (!artist || artist.status !== 'APPROVED') throw new HttpError(404, 'Not found');
   const release = await prisma.d2fRelease.findUnique({
     where: { artistId_slug: { artistId: artist.id, slug: String(req.params.songSlug).toLowerCase() } },
+    include: { tracks: { orderBy: { position: 'asc' }, select: { id: true, title: true, position: true } } },
   });
   if (!release || release.status === 'REMOVED') throw new HttpError(404, 'Not found');
   res.json({
@@ -552,7 +625,10 @@ router.get('/public/page/:artistSlug/:songSlug', h(async (req, res) => {
 }));
 
 async function loadPurchasable(releaseId) {
-  const release = await prisma.d2fRelease.findUnique({ where: { id: String(releaseId) }, include: { artist: true } });
+  const release = await prisma.d2fRelease.findUnique({
+    where: { id: String(releaseId) },
+    include: { artist: true, tracks: { orderBy: { position: 'asc' }, select: { id: true, title: true, position: true } } },
+  });
   if (!release || release.artist.status !== 'APPROVED') throw new HttpError(404, 'Not found');
   if (!isAvailable(release)) throw new HttpError(410, 'This pre-sale has ended', 'ENDED');
   return release;
@@ -705,19 +781,17 @@ router.post('/public/releases/:id/stream-token', h(async (req, res) => {
     url: `${PUBLIC_BASE}/api/d2f/stream/${release.id}?st=${streamToken}`,
     mediaType: release.mediaType,
     mime: release.mediaMime,
+    tracks: (release.tracks || []).map((t) => ({
+      id: t.id,
+      title: t.title,
+      position: t.position,
+      url: `${PUBLIC_BASE}/api/d2f/track/${t.id}/stream?st=${streamToken}`,
+    })),
   });
 }));
 
-// GET /api/d2f/stream/:id?st=... — stream-only playback with HTTP range support
-router.get('/stream/:id', h(async (req, res) => {
-  const token = verifyToken(req.query.st, 'd2fs');
-  if (!token || token.rid !== req.params.id) throw new HttpError(401, 'Payment required');
-
-  const release = await prisma.d2fRelease.findUnique({ where: { id: token.rid }, include: { artist: { select: { status: true, stageName: true } } } });
-  if (!release || release.artist.status !== 'APPROVED' || !isAvailable(release)) throw new HttpError(410, 'This pre-sale has ended');
-  const file = mediaPath(release.mediaFile);
-  if (!file) throw new HttpError(404, 'Not found');
-
+// Streams a file with HTTP range support; dl=1 forces a device download.
+async function serveMedia(req, res, { file, mime, downloadName }) {
   let stat;
   try {
     stat = await fsp.stat(file);
@@ -746,16 +820,10 @@ router.get('/stream/:id', h(async (req, res) => {
     res.status(206).setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
   }
 
-  res.setHeader('Content-Type', release.mediaMime || 'application/octet-stream');
+  res.setHeader('Content-Type', mime || 'application/octet-stream');
   res.setHeader('Content-Length', end - start + 1);
   res.setHeader('Accept-Ranges', 'bytes');
-  if (req.query.dl === '1') {
-    const safeName = `${release.artist.stageName} - ${release.title}`.replace(/[^\w.\- ]+/g, '_').trim() || 'umunsi-d2f';
-    const ext = (release.mediaFile || '').split('.').pop() || (release.mediaType === 'VIDEO' ? 'mp4' : 'mp3');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}.${ext}"`);
-  } else {
-    res.setHeader('Content-Disposition', 'inline');
-  }
+  res.setHeader('Content-Disposition', req.query.dl === '1' ? `attachment; filename="${downloadName}"` : 'inline');
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Robots-Tag', 'noindex');
@@ -764,6 +832,46 @@ router.get('/stream/:id', h(async (req, res) => {
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
   stream.pipe(res);
+}
+
+const cleanName = (s) => String(s || '').replace(/[^\w.\- ]+/g, '_').trim() || 'umunsi-d2f';
+
+// GET /api/d2f/stream/:id?st=... — single-file release playback
+router.get('/stream/:id', h(async (req, res) => {
+  const token = verifyToken(req.query.st, 'd2fs');
+  if (!token || token.rid !== req.params.id) throw new HttpError(401, 'Payment required');
+
+  const release = await prisma.d2fRelease.findUnique({
+    where: { id: token.rid },
+    include: { artist: { select: { status: true, stageName: true } }, _count: { select: { tracks: true } } },
+  });
+  if (!release || release.artist.status !== 'APPROVED' || !isAvailable(release)) throw new HttpError(410, 'This pre-sale has ended');
+  const file = mediaPath(release.mediaFile);
+  if (!file) throw new HttpError(404, 'Not found');
+
+  const ext = (release.mediaFile || '').split('.').pop() || (release.mediaType === 'VIDEO' ? 'mp4' : 'mp3');
+  return serveMedia(req, res, { file, mime: release.mediaMime, downloadName: `${cleanName(`${release.artist.stageName} - ${release.title}`)}.${ext}` });
+}));
+
+// GET /api/d2f/track/:trackId/stream?st=... — one track of an EP/Album
+router.get('/track/:trackId/stream', h(async (req, res) => {
+  const token = verifyToken(req.query.st, 'd2fs');
+  if (!token) throw new HttpError(401, 'Payment required');
+
+  const track = await prisma.d2fTrack.findUnique({
+    where: { id: String(req.params.trackId) },
+    include: { release: { include: { artist: { select: { status: true, stageName: true } } } } },
+  });
+  if (!track || !track.mediaFile || track.releaseId !== token.rid) throw new HttpError(401, 'Payment required');
+  const release = track.release;
+  if (!release || release.artist.status !== 'APPROVED' || !isAvailable({ ...release, tracks: [track] })) {
+    throw new HttpError(410, 'This pre-sale has ended');
+  }
+  const file = mediaPath(track.mediaFile);
+  if (!file) throw new HttpError(404, 'Not found');
+
+  const ext = track.mediaFile.split('.').pop() || 'mp3';
+  return serveMedia(req, res, { file, mime: track.mediaMime, downloadName: `${cleanName(`${release.artist.stageName} - ${track.title}`)}.${ext}` });
 }));
 
 // ---------- artist ----------
@@ -812,7 +920,7 @@ async function releasesWithStats(where) {
     where,
     orderBy: { createdAt: 'desc' },
     take: 500,
-    include: { artist: { select: { stageName: true, slug: true } } },
+    include: { artist: { select: { stageName: true, slug: true } }, _count: { select: { tracks: true } } },
   });
   const stats = releases.length
     ? await prisma.d2fPurchase.groupBy({
@@ -1191,7 +1299,11 @@ router.put('/admin/withdrawals/:id/pay', ...admin, h(async (req, res) => {
 // upload sessions. The release row, cover art and artist bio are kept.
 async function runExpiryJob() {
   const expired = await prisma.d2fRelease.findMany({
-    where: { mediaFile: { not: null }, presaleEndsAt: { lte: new Date() } },
+    where: {
+      presaleEndsAt: { lte: new Date() },
+      mediaDeletedAt: null,
+      OR: [{ mediaFile: { not: null } }, { tracks: { some: { mediaFile: { not: '' } } } }],
+    },
     take: 200,
   });
   for (const release of expired) {
