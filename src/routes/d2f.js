@@ -16,6 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const nodemailer = require('nodemailer');
 const sharp = require('sharp');
 const slugify = require('slugify');
 const { PrismaClient } = require('@prisma/client');
@@ -202,6 +203,74 @@ async function uniqueReleaseSlug(artistId, title) {
     if (!taken) return candidate;
   }
   return `${base}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+// ---------- approval welcome email ----------
+const getMailTransport = () => {
+  const host = process.env.SMTP_HOST;
+  const port = Number(process.env.SMTP_PORT || 587);
+  const user = process.env.SMTP_USER;
+  const pass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS;
+  if (!host || !user || !pass) return null;
+  return nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } });
+};
+
+const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+const D2F_BRANDS = [
+  { name: 'Umunsi.com', url: 'https://www.umunsi.com', desc: 'News, entertainment and your music pages' },
+  { name: 'UCLASS', url: 'https://student.umunsi.com', desc: 'student.umunsi.com' },
+  { name: 'UMUNSI MEDIA', url: 'https://writer.umunsi.com', desc: 'writer.umunsi.com' },
+];
+
+// Sent once when an artist's profile is approved. Failure is logged only -
+// it must never block the admin action.
+async function sendArtistApprovalEmail(artist) {
+  try {
+    const transport = getMailTransport();
+    if (!transport || !artist.userId) return;
+    const user = await prisma.user.findUnique({ where: { id: artist.userId }, select: { email: true, firstName: true } });
+    if (!user || !user.email) return;
+
+    const cards = D2F_BRANDS.map((b) => `
+      <td style="padding:6px">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff;border:1px solid #e5e7eb;border-radius:12px">
+          <tr><td style="padding:16px 14px;text-align:center">
+            <p style="margin:0 0 6px;font-size:15px;font-weight:800;color:#0f172a">${esc(b.name)}</p>
+            <p style="margin:0 0 10px;font-size:12px;color:#64748b">${esc(b.desc)}</p>
+            <a href="${b.url}" style="font-size:12px;font-weight:700;color:#2563eb;text-decoration:none">${b.url.replace('https://', '')}</a>
+          </td></tr>
+        </table>
+      </td>`).join('');
+
+    await transport.sendMail({
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to: user.email,
+      subject: 'Welcome to Umunsi for Artists - your profile is approved',
+      html: `<!doctype html><html><body style="margin:0;padding:0;background:#0b0718;font-family:Arial,Helvetica,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#0b0718;padding:24px 12px">
+<tr><td align="center">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%">
+  <tr><td style="background:linear-gradient(135deg,#1e1b4b,#312e81);border-radius:16px 16px 0 0;padding:28px 28px 24px;text-align:center">
+    <p style="margin:0 0 4px;font-size:11px;letter-spacing:3px;color:#fbbf24;font-weight:800">UMUNSI FOR ARTISTS</p>
+    <p style="margin:0;font-size:26px;font-weight:900;color:#ffffff">You are approved, ${esc(artist.stageName)}!</p>
+    <p style="margin:10px 0 0;font-size:13px;color:#c7d2fe">Welcome aboard. You can now upload a song or video, set your price and sell it directly to your fans - you keep 70% of every sale.</p>
+    <p style="margin:18px 0 0"><a href="https://www.umunsi.com/artist/dashboard" style="display:inline-block;background:#2563eb;color:#ffffff;font-size:14px;font-weight:800;padding:12px 28px;border-radius:10px;text-decoration:none">Open your artist dashboard</a></p>
+  </td></tr>
+  <tr><td style="background:#f8fafc;padding:20px 20px 10px;border-radius:0 0 16px 16px">
+    <p style="margin:0 0 10px;font-size:12px;font-weight:800;color:#64748b;text-align:center;letter-spacing:2px">OUR BRANDS</p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${cards}</tr></table>
+    <p style="margin:16px 0 8px;font-size:11px;color:#94a3b8;text-align:center">The Umunsi team - umunsi.com</p>
+  </td></tr>
+</table>
+</td></tr></table>
+</body></html>`,
+      text: `Welcome to Umunsi for Artists, ${artist.stageName}! Your artist profile was approved. Open https://www.umunsi.com/artist/dashboard to upload music and earn 70% of every sale. Our brands: Umunsi.com, UCLASS (student.umunsi.com), UMUNSI MEDIA (writer.umunsi.com).`,
+    });
+    console.log(`D2F: approval email sent to ${user.email} for artist ${artist.stageName}`);
+  } catch (error) {
+    console.error('D2F: approval email failed:', error.message);
+  }
 }
 
 // ---------- chunked uploads ----------
@@ -954,6 +1023,7 @@ router.post('/admin/artists', ...admin, h(async (req, res) => {
   const artist = await prisma.d2fArtist.create({
     data: { ...data, userId: userId || null, slug: await uniqueArtistSlug(data.stageName), status: 'APPROVED', createdById: req.user.id },
   });
+  sendArtistApprovalEmail(artist);
   res.status(201).json({ success: true, artist: safeArtist(artist) });
 }));
 
@@ -973,6 +1043,7 @@ router.put('/admin/artists/:id', ...admin, h(async (req, res) => {
   if (body.email) data.userId = await resolveLinkedUser(body.email, artist.id);
   if (body.resetPin === true) Object.assign(data, { pinHash: null, pinFailedAttempts: 0, pinLockedUntil: null });
   const updated = await prisma.d2fArtist.update({ where: { id: artist.id }, data });
+  if (updated.status === 'APPROVED' && artist.status !== 'APPROVED') sendArtistApprovalEmail(updated);
   res.json({ success: true, artist: safeArtist(updated) });
 }));
 
