@@ -962,8 +962,65 @@ router.post('/me/withdraw', authenticateToken, loadArtist(true), h(async (req, r
     return tx.d2fWithdrawal.create({ data: { artistId: artist.id, msisdn, accountName, amount, status: 'PENDING' } });
   });
 
-  res.status(201).json({ success: true, withdrawalId: withdrawal.id });
+  // Pay it out right away through MTN Disbursement. Airtel numbers and any
+  // failure fall back to the admin payout queue instead of blocking the artist.
+  let payout = { status: 'QUEUED', message: 'Payout request received.' };
+  if (MTN_RE.test(msisdn)) {
+    try {
+      payout = await disburseWithdrawal(withdrawal.id);
+    } catch (error) {
+      console.error('D2F auto payout failed:', error.message);
+      await prisma.d2fWithdrawal.update({
+        where: { id: withdrawal.id },
+        data: { note: `Auto payout error - needs manual pay: ${String(error.message).slice(0, 200)}` },
+      });
+      payout = { status: 'QUEUED', message: 'Payout queued - it will be processed shortly.' };
+    }
+  }
+
+  res.status(201).json({ success: true, withdrawalId: withdrawal.id, payout: payout.status, message: payout.message });
 }));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Sends a withdrawal to MTN MoMo and waits a few seconds for the final answer.
+// In-flight transfers are settled later by the scheduler.
+async function disburseWithdrawal(withdrawalId) {
+  const withdrawal = await prisma.d2fWithdrawal.findUnique({ where: { id: withdrawalId } });
+  if (!withdrawal || withdrawal.status !== 'PENDING') return { status: 'QUEUED' };
+
+  const referenceId = momoService.generateReferenceId();
+  await momoService.disburse({
+    referenceId,
+    amount: withdrawal.amount,
+    msisdn: withdrawal.msisdn,
+    externalId: withdrawal.id,
+    payerMessage: 'Umunsi for Artists - artist payout',
+    payeeNote: 'Umunsi.com D2F earnings',
+  });
+  await prisma.d2fWithdrawal.update({ where: { id: withdrawal.id }, data: { providerRef: referenceId } });
+
+  for (let i = 0; i < 4; i += 1) {
+    await sleep(4000);
+    const st = await momoService.checkTransferStatus(referenceId);
+    if (st.status === 'SUCCESS') {
+      await prisma.d2fWithdrawal.update({
+        where: { id: withdrawal.id },
+        data: { status: 'PAID', resolvedAt: new Date(), note: 'Paid automatically via MTN MoMo' },
+      });
+      return { status: 'PAID', message: `Paid! ${withdrawal.amount} RWF was sent to ${withdrawal.msisdn}` };
+    }
+    if (st.status === 'FAILED') {
+      const reason = st.reason ? JSON.stringify(st.reason).slice(0, 200) : 'rejected by MTN';
+      await prisma.d2fWithdrawal.update({
+        where: { id: withdrawal.id },
+        data: { status: 'REJECTED', resolvedAt: new Date(), note: `MoMo payout failed: ${reason}` },
+      });
+      return { status: 'FAILED', message: 'The payout was rejected by MTN. Check the MoMo number and name, then try again.' };
+    }
+  }
+  return { status: 'PENDING', message: 'Payout is being processed by MTN - check your phone shortly.' };
+}
 
 // ---------- admin ----------
 const admin = [authenticateToken, requireAdmin];
@@ -1113,6 +1170,17 @@ router.put('/admin/withdrawals/:id', ...admin, h(async (req, res) => {
   res.json({ success: true });
 }));
 
+// PUT /api/d2f/admin/withdrawals/:id/pay — push a queued payout through MTN
+// Disbursement now (for Airtel it errors so admin knows to pay manually).
+router.put('/admin/withdrawals/:id/pay', ...admin, h(async (req, res) => {
+  const withdrawal = await prisma.d2fWithdrawal.findUnique({ where: { id: req.params.id } });
+  if (!withdrawal) throw new HttpError(404, 'Withdrawal not found');
+  if (withdrawal.status !== 'PENDING') throw new HttpError(409, 'This withdrawal was already handled');
+  if (!MTN_RE.test(withdrawal.msisdn)) throw new HttpError(400, 'This is an Airtel number - pay it from the Airtel merchant line, then use "Mark as Paid"');
+  const payout = await disburseWithdrawal(withdrawal.id);
+  res.json({ success: true, payout: payout.status, message: payout.message || payout.status });
+}));
+
 // ---------- background job ----------
 // Runs every 10 minutes. Deletes the full media file of every release whose
 // pre-sale has ended, settles payments left pending, and clears abandoned
@@ -1145,6 +1213,25 @@ async function runExpiryJob() {
     const status = await settlePurchase(purchase);
     if (status === 'PENDING' && new Date(purchase.createdAt).getTime() < cutoff) {
       await prisma.d2fPurchase.updateMany({ where: { id: purchase.id, status: 'PENDING' }, data: { status: 'FAILED' } });
+    }
+  }
+
+  // Settle auto payouts that were still in flight with MTN.
+  const inFlight = await prisma.d2fWithdrawal.findMany({
+    where: { status: 'PENDING', providerRef: { not: null } },
+    take: 50,
+  });
+  for (const w of inFlight) {
+    try {
+      const st = await momoService.checkTransferStatus(w.providerRef);
+      if (st.status === 'SUCCESS') {
+        await prisma.d2fWithdrawal.update({ where: { id: w.id }, data: { status: 'PAID', resolvedAt: new Date(), note: 'Paid automatically via MTN MoMo' } });
+      } else if (st.status === 'FAILED') {
+        const reason = st.reason ? JSON.stringify(st.reason).slice(0, 200) : 'rejected by MTN';
+        await prisma.d2fWithdrawal.update({ where: { id: w.id }, data: { status: 'REJECTED', resolvedAt: new Date(), note: `MoMo payout failed: ${reason}` } });
+      }
+    } catch (error) {
+      console.error(`D2F: withdrawal settle failed for ${w.id}:`, error.message);
     }
   }
 
