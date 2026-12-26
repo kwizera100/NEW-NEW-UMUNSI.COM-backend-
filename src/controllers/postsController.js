@@ -266,9 +266,6 @@ const notifyPostMilestoneIfNeeded = async (post, views) => {
         ? prisma.user.findMany({
             where: {
               isActive: true,
-              email: {
-                not: null,
-              },
             },
             select: {
               email: true,
