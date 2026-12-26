@@ -709,7 +709,7 @@ router.get('/stream/:id', h(async (req, res) => {
   const token = verifyToken(req.query.st, 'd2fs');
   if (!token || token.rid !== req.params.id) throw new HttpError(401, 'Payment required');
 
-  const release = await prisma.d2fRelease.findUnique({ where: { id: token.rid }, include: { artist: { select: { status: true } } } });
+  const release = await prisma.d2fRelease.findUnique({ where: { id: token.rid }, include: { artist: { select: { status: true, stageName: true } } } });
   if (!release || release.artist.status !== 'APPROVED' || !isAvailable(release)) throw new HttpError(410, 'This pre-sale has ended');
   const file = mediaPath(release.mediaFile);
   if (!file) throw new HttpError(404, 'Not found');
@@ -745,7 +745,13 @@ router.get('/stream/:id', h(async (req, res) => {
   res.setHeader('Content-Type', release.mediaMime || 'application/octet-stream');
   res.setHeader('Content-Length', end - start + 1);
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Disposition', 'inline');
+  if (req.query.dl === '1') {
+    const safeName = `${release.artist.stageName} - ${release.title}`.replace(/[^\w.\- ]+/g, '_').trim() || 'umunsi-d2f';
+    const ext = (release.mediaFile || '').split('.').pop() || (release.mediaType === 'VIDEO' ? 'mp4' : 'mp3');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}.${ext}"`);
+  } else {
+    res.setHeader('Content-Disposition', 'inline');
+  }
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Robots-Tag', 'noindex');
