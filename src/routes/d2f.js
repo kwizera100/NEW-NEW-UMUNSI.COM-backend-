@@ -30,7 +30,7 @@ const router = express.Router();
 const ARTIST_PERCENT = 70;
 const MIN_PRICE_RWF = 100;
 const MAX_PRICE_RWF = 500000;
-const MIN_WITHDRAW_RWF = 1000;
+const MIN_WITHDRAW_RWF = 700;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 300 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;
@@ -505,6 +505,31 @@ async function removeMedia(release) {
 }
 
 // ---------- public ----------
+
+// GET /api/d2f/public/releases — catalog of everything currently on sale.
+router.get('/public/releases', h(async (req, res) => {
+  const releases = await prisma.d2fRelease.findMany({
+    where: {
+      status: 'LIVE',
+      mediaFile: { not: null },
+      presaleEndsAt: { gt: new Date() },
+      artist: { status: 'APPROVED' },
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 100,
+    include: { artist: { select: { stageName: true, slug: true, photoUrl: true } } },
+  });
+  res.json({
+    success: true,
+    releases: releases.map((r) => ({
+      ...publicRelease(r),
+      artistName: r.artist.stageName,
+      artistSlug: r.artist.slug,
+      artistPhoto: r.artist.photoUrl || '',
+      path: `/music/${r.artist.slug}/${r.slug}`,
+    })),
+  });
+}));
 
 // GET /api/d2f/public/page/:artistSlug/:songSlug — page data. Never exposes the media file.
 router.get('/public/page/:artistSlug/:songSlug', h(async (req, res) => {
