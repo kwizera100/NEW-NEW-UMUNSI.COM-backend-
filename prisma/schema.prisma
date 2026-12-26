@@ -292,6 +292,7 @@ model D2fRelease {
   slug           String
   description    String?
   mediaType      String
+  releaseKind    String    @default("SINGLE")
   coverUrl       String
   mediaFile      String?
   mediaMime      String?

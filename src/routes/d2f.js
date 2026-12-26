@@ -135,6 +135,7 @@ const publicRelease = (r) => ({
   slug: r.slug,
   description: r.description || '',
   mediaType: r.mediaType,
+  releaseKind: r.releaseKind || 'SINGLE',
   coverUrl: r.coverUrl,
   priceRwf: r.priceRwf,
   presaleEndsAt: r.presaleEndsAt,
@@ -444,6 +445,8 @@ async function createRelease(artist, body, actor) {
   const description = str(body.description, 1000) || null;
   const mediaType = String(body.mediaType || '').toUpperCase();
   if (!['AUDIO', 'VIDEO'].includes(mediaType)) throw new HttpError(400, 'Choose audio or video');
+  const releaseKind = String(body.releaseKind || 'SINGLE').toUpperCase();
+  if (!['SINGLE', 'EP', 'ALBUM'].includes(releaseKind)) throw new HttpError(400, 'Choose Single, EP or Album');
 
   const priceRwf = Number(body.priceRwf);
   if (!Number.isInteger(priceRwf) || priceRwf < MIN_PRICE_RWF || priceRwf > MAX_PRICE_RWF) {
@@ -478,6 +481,7 @@ async function createRelease(artist, body, actor) {
         slug,
         description,
         mediaType,
+        releaseKind,
         coverUrl,
         mediaFile,
         mediaMime: meta.mime,
