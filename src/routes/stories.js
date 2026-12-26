@@ -95,6 +95,8 @@ const uniqueSlug = async (title) => {
   return `${base}-${Date.now()}`;
 };
 
+const maskMsisdn = (m) => String(m || '').replace(/^(\d{5})\d+(\d{3})$/, '$1•••••$2');
+
 const storyView = (s, withEps = false) => ({
   id: s.id,
   slug: s.slug,
@@ -122,7 +124,7 @@ const storyView = (s, withEps = false) => ({
 router.get('/public', h(async (req, res) => {
   const stories = await prisma.d2fStory.findMany({
     where: { published: true },
-    orderBy: { createdAt: 'desc' },
+    orderBy: { updatedAt: 'desc' },
     include: { _count: { select: { episodes: true } }, episodes: { where: { isFree: true }, select: { id: true } } },
   });
   res.json({ success: true, stories: stories.map((s) => storyView({ ...s, freeEps: s.episodes })) });
@@ -268,6 +270,151 @@ router.post('/public/redeem', h(async (req, res) => {
   res.json({ success: true, storySlug: match.story.slug, ...issueAccess(match) });
 }));
 
+// ---------- writer (the storyteller's own panel) ----------
+
+async function ownStory(req, id) {
+  const story = await prisma.d2fStory.findUnique({ where: { id: String(id) } });
+  if (!story || story.userId !== req.user.id) throw new HttpError(404, 'Story not found');
+  return story;
+}
+
+// GET /api/stories/writer — the writer's own stories + sales stats
+router.get('/writer', authenticateToken, h(async (req, res) => {
+  const stories = await prisma.d2fStory.findMany({
+    where: { userId: req.user.id },
+    orderBy: { createdAt: 'desc' },
+    include: {
+      _count: { select: { episodes: true } },
+      purchases: { where: { status: 'SUCCESS' }, select: { amount: true } },
+    },
+  });
+  res.json({
+    success: true,
+    stories: stories.map((s) => ({
+      ...storyView(s),
+      unlocks: s.purchases.length,
+      gross: s.purchases.reduce((t, p) => t + p.amount, 0),
+      purchases: undefined,
+    })),
+  });
+}));
+
+// POST /api/stories/writer — writer creates a story (visible immediately)
+router.post('/writer', authenticateToken, h(async (req, res) => {
+  const title = str(req.body?.title, 200);
+  if (!title) throw new HttpError(400, 'Title is required');
+  const priceRwf = parseInt(req.body?.priceRwf, 10) || 0;
+  if (priceRwf && (priceRwf < MIN_PRICE_RWF || priceRwf > MAX_PRICE_RWF)) {
+    throw new HttpError(400, `Price must be between ${MIN_PRICE_RWF} and ${MAX_PRICE_RWF} RWF (or 0 for free)`);
+  }
+  const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { firstName: true, username: true } });
+  const story = await prisma.d2fStory.create({
+    data: {
+      slug: await uniqueSlug(title),
+      title,
+      writer: str(req.body?.writer, 120) || user.firstName || user.username || 'Michou',
+      place: str(req.body?.place, 120),
+      description: str(req.body?.description, 5000),
+      coverImage: str(req.body?.coverImage, 500),
+      priceRwf,
+      category: cleanCategory(req.body?.category),
+      published: req.body?.published !== false,
+      userId: req.user.id,
+    },
+    include: { _count: { select: { episodes: true } } },
+  });
+  res.json({ success: true, story: storyView(story) });
+}));
+
+// PUT /api/stories/writer/:id — edit own story
+router.put('/writer/:id', authenticateToken, h(async (req, res) => {
+  const story = await ownStory(req, req.params.id);
+  const data = {};
+  if (req.body?.title !== undefined) data.title = str(req.body.title, 200) || story.title;
+  if (req.body?.writer !== undefined) data.writer = str(req.body.writer, 120);
+  if (req.body?.place !== undefined) data.place = str(req.body.place, 120);
+  if (req.body?.description !== undefined) data.description = str(req.body.description, 5000);
+  if (req.body?.coverImage !== undefined) data.coverImage = str(req.body.coverImage, 500);
+  if (req.body?.priceRwf !== undefined) {
+    const priceRwf = parseInt(req.body.priceRwf, 10) || 0;
+    if (priceRwf && (priceRwf < MIN_PRICE_RWF || priceRwf > MAX_PRICE_RWF)) {
+      throw new HttpError(400, `Price must be between ${MIN_PRICE_RWF} and ${MAX_PRICE_RWF} RWF (or 0 for free)`);
+    }
+    data.priceRwf = priceRwf;
+  }
+  if (req.body?.category !== undefined) data.category = cleanCategory(req.body.category);
+  if (req.body?.published !== undefined) data.published = !!req.body.published;
+  const updated = await prisma.d2fStory.update({ where: { id: story.id }, data, include: { _count: { select: { episodes: true } } } });
+  res.json({ success: true, story: storyView(updated) });
+}));
+
+// DELETE /api/stories/writer/:id — delete own story
+router.delete('/writer/:id', authenticateToken, h(async (req, res) => {
+  const story = await ownStory(req, req.params.id);
+  await prisma.d2fStory.delete({ where: { id: story.id } });
+  res.json({ success: true });
+}));
+
+// GET /api/stories/writer/:id/episodes — own episodes with bodies
+router.get('/writer/:id/episodes', authenticateToken, h(async (req, res) => {
+  const story = await ownStory(req, req.params.id);
+  const episodes = await prisma.d2fStoryEpisode.findMany({ where: { storyId: story.id }, orderBy: { position: 'asc' } });
+  res.json({ success: true, episodes });
+}));
+
+// POST /api/stories/writer/:id/episodes — add episode to own story
+router.post('/writer/:id/episodes', authenticateToken, h(async (req, res) => {
+  const story = await ownStory(req, req.params.id);
+  const count = await prisma.d2fStoryEpisode.count({ where: { storyId: story.id } });
+  if (count >= MAX_EPISODES) throw new HttpError(400, `A story can have at most ${MAX_EPISODES} episodes`);
+  const ep = await prisma.d2fStoryEpisode.create({
+    data: {
+      storyId: story.id,
+      position: count + 1,
+      title: str(req.body?.title, 200),
+      body: String(req.body?.body || '').slice(0, 200000),
+      isFree: req.body?.isFree !== undefined ? !!req.body.isFree : count === 0,
+    },
+  });
+  await prisma.d2fStory.update({ where: { id: story.id }, data: { updatedAt: new Date() } });
+  res.json({ success: true, episode: ep });
+}));
+
+// PUT /api/stories/writer/episodes/:id — edit episode of own story
+router.put('/writer/episodes/:id', authenticateToken, h(async (req, res) => {
+  const ep = await prisma.d2fStoryEpisode.findUnique({ where: { id: String(req.params.id) }, include: { story: { select: { userId: true, id: true } } } });
+  if (!ep || ep.story.userId !== req.user.id) throw new HttpError(404, 'Episode not found');
+  const data = {};
+  if (req.body?.title !== undefined) data.title = str(req.body.title, 200);
+  if (req.body?.body !== undefined) data.body = String(req.body.body).slice(0, 200000);
+  if (req.body?.isFree !== undefined) data.isFree = !!req.body.isFree;
+  const updated = await prisma.d2fStoryEpisode.update({ where: { id: ep.id }, data });
+  await prisma.d2fStory.update({ where: { id: ep.story.id }, data: { updatedAt: new Date() } });
+  res.json({ success: true, episode: updated });
+}));
+
+// DELETE /api/stories/writer/episodes/:id — delete own episode
+router.delete('/writer/episodes/:id', authenticateToken, h(async (req, res) => {
+  const ep = await prisma.d2fStoryEpisode.findUnique({ where: { id: String(req.params.id) }, include: { story: { select: { userId: true } } } });
+  if (!ep || ep.story.userId !== req.user.id) throw new HttpError(404, 'Episode not found');
+  await prisma.d2fStoryEpisode.delete({ where: { id: ep.id } });
+  res.json({ success: true });
+}));
+
+// GET /api/stories/writer/:id/purchases — readers who paid (masked phone)
+router.get('/writer/:id/purchases', authenticateToken, h(async (req, res) => {
+  const story = await ownStory(req, req.params.id);
+  const buyers = await prisma.d2fStoryPurchase.findMany({
+    where: { storyId: story.id, status: 'SUCCESS' },
+    orderBy: { paidAt: 'desc' },
+    select: { id: true, msisdn: true, amount: true, paidAt: true },
+  });
+  res.json({
+    success: true,
+    buyers: buyers.map((b) => ({ id: b.id, phone: maskMsisdn(b.msisdn), amount: b.amount, paidAt: b.paidAt })),
+  });
+}));
+
 // ---------- admin ----------
 
 // GET /api/stories/admin â€” all stories + sales stats
@@ -309,6 +456,7 @@ router.post('/admin', authenticateToken, requireAdmin, h(async (req, res) => {
       priceRwf,
       category: cleanCategory(req.body?.category),
       published: !!req.body?.published,
+      ...(req.body?.ownerEmail ? { userId: (await prisma.user.findUnique({ where: { email: str(req.body.ownerEmail, 200).toLowerCase() }, select: { id: true } }))?.id } : {}),
     },
     include: { _count: { select: { episodes: true } } },
   });
