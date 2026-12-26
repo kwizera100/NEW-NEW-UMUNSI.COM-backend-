@@ -101,6 +101,7 @@ const storyView = (s, withEps = false) => ({
   priceRwf: s.priceRwf,
   published: s.published,
   episodeCount: s._count ? s._count.episodes : (s.episodes ? s.episodes.length : 0),
+  freeCount: s.freeEps ? s.freeEps.length : undefined,
   episodes: withEps
     ? (s.episodes || [])
         .sort((a, b) => a.position - b.position)
@@ -116,9 +117,9 @@ router.get('/public', h(async (req, res) => {
   const stories = await prisma.d2fStory.findMany({
     where: { published: true },
     orderBy: { createdAt: 'desc' },
-    include: { _count: { select: { episodes: true } } },
+    include: { _count: { select: { episodes: true } }, episodes: { where: { isFree: true }, select: { id: true } } },
   });
-  res.json({ success: true, stories: stories.map((s) => storyView(s)) });
+  res.json({ success: true, stories: stories.map((s) => storyView({ ...s, freeEps: s.episodes })) });
 }));
 
 // GET /api/stories/public/story/:slug â€” story detail + episode list (no paid bodies)
