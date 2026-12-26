@@ -18,6 +18,7 @@ const MIN_PRICE_RWF = 100;
 const MAX_PRICE_RWF = 500000;
 const MAX_EPISODES = 200;
 const ACCESS_TOKEN_SECONDS = 365 * 24 * 60 * 60;
+const STORY_CATEGORIES = new Set(['URUKUNDO', 'UMURYANGO', 'IZITEYE UBWOBA', 'INKURU MPAMO']);
 
 const SECRET = process.env.JWT_SECRET
   ? crypto.createHmac('sha256', process.env.JWT_SECRET).update('umunsi-stories-v1').digest('hex')
@@ -44,6 +45,10 @@ const h = (fn) => (req, res, next) =>
   });
 
 const str = (v, max = 500) => String(v == null ? '' : v).trim().slice(0, max);
+const cleanCategory = (v) => {
+  const c = String(v || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  return STORY_CATEGORIES.has(c) ? c : 'URUKUNDO';
+};
 
 function normalizeMsisdn(raw) {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -99,6 +104,7 @@ const storyView = (s, withEps = false) => ({
   description: s.description,
   coverImage: s.coverImage,
   priceRwf: s.priceRwf,
+  category: s.category || 'URUKUNDO',
   published: s.published,
   episodeCount: s._count ? s._count.episodes : (s.episodes ? s.episodes.length : 0),
   freeCount: s.freeEps ? s.freeEps.length : undefined,
@@ -301,6 +307,7 @@ router.post('/admin', authenticateToken, requireAdmin, h(async (req, res) => {
       description: str(req.body?.description, 5000),
       coverImage: str(req.body?.coverImage, 500),
       priceRwf,
+      category: cleanCategory(req.body?.category),
       published: !!req.body?.published,
     },
     include: { _count: { select: { episodes: true } } },
@@ -325,6 +332,7 @@ router.put('/admin/:id', authenticateToken, requireAdmin, h(async (req, res) => 
     }
     data.priceRwf = priceRwf;
   }
+  if (req.body?.category !== undefined) data.category = cleanCategory(req.body.category);
   if (req.body?.published !== undefined) data.published = !!req.body.published;
   const updated = await prisma.d2fStory.update({
     where: { id: story.id },
