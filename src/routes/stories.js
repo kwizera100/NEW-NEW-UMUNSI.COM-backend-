@@ -552,5 +552,94 @@ router.delete('/admin/episodes/:id', authenticateToken, requireAdmin, h(async (r
   res.json({ success: true });
 }));
 
+
+// ---- Public story comments (name + phone, no account) ----
+const COMMENT_PHONE_RE = /^\+?[0-9]{8,15}$/;
+
+router.get('/public/story/:slug/comments', h(async (req, res) => {
+  const story = await prisma.d2fStory.findUnique({
+    where: { slug: String(req.params.slug) },
+    select: { id: true },
+  });
+  if (!story) throw new HttpError(404, 'Story not found.', 'NOT_FOUND');
+
+  const where = { storyId: story.id };
+  if (req.query.episode) where.episodeId = String(req.query.episode);
+
+  const all = await prisma.d2fStoryComment.findMany({
+    where,
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, episodeId: true, parentId: true, name: true, content: true, likes: true, createdAt: true },
+  });
+
+  const byParent = new Map();
+  for (const c of all) {
+    const key = c.parentId || '';
+    if (!byParent.has(key)) byParent.set(key, []);
+    byParent.get(key).push(c);
+  }
+  const comments = (byParent.get('') || [])
+    .slice()
+    .reverse()
+    .map((c) => ({ ...c, replies: byParent.get(c.id) || [] }));
+  res.json({ comments });
+}));
+
+router.post('/public/story/:slug/comments', h(async (req, res) => {
+  const story = await prisma.d2fStory.findUnique({
+    where: { slug: String(req.params.slug) },
+    select: { id: true },
+  });
+  if (!story) throw new HttpError(404, 'Story not found.', 'NOT_FOUND');
+
+  const name = String(req.body?.name || '').trim();
+  const phone = String(req.body?.phone || '').trim().replace(/[\s-]/g, '');
+  const content = String(req.body?.content || '').trim();
+  const episodeId = req.body?.episodeId ? String(req.body.episodeId) : null;
+  const parentId = req.body?.parentId ? String(req.body.parentId) : null;
+
+  if (name.length < 2 || name.length > 60) {
+    throw new HttpError(400, 'Please enter your name.', 'BAD_NAME');
+  }
+  if (!COMMENT_PHONE_RE.test(phone)) {
+    throw new HttpError(400, 'Please enter a valid phone number.', 'BAD_PHONE');
+  }
+  if (content.length < 2 || content.length > 2000) {
+    throw new HttpError(400, 'Comment must be between 2 and 2000 characters.', 'BAD_CONTENT');
+  }
+  if (episodeId) {
+    const ep = await prisma.d2fStoryEpisode.findFirst({
+      where: { id: episodeId, storyId: story.id },
+      select: { id: true },
+    });
+    if (!ep) throw new HttpError(400, 'Episode not found.', 'BAD_EPISODE');
+  }
+  if (parentId) {
+    const parent = await prisma.d2fStoryComment.findFirst({
+      where: { id: parentId, storyId: story.id },
+      select: { id: true },
+    });
+    if (!parent) throw new HttpError(400, 'Parent comment not found.', 'BAD_PARENT');
+  }
+
+  const comment = await prisma.d2fStoryComment.create({
+    data: { storyId: story.id, episodeId, parentId, name, phone, content },
+    select: { id: true, episodeId: true, parentId: true, name: true, content: true, likes: true, createdAt: true },
+  });
+  res.status(201).json({ comment });
+}));
+
+router.post('/public/comments/:id/like', h(async (req, res) => {
+  const c = await prisma.d2fStoryComment
+    .update({
+      where: { id: String(req.params.id) },
+      data: { likes: { increment: 1 } },
+      select: { id: true, likes: true },
+    })
+    .catch(() => null);
+  if (!c) throw new HttpError(404, 'Comment not found.', 'NOT_FOUND');
+  res.json({ likes: c.likes });
+}));
+
 module.exports = { router };
 

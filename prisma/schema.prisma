@@ -392,6 +392,7 @@ model D2fStory {
 
   episodes  D2fStoryEpisode[]
   purchases D2fStoryPurchase[]
+  comments  D2fStoryComment[]
 
   @@index([published])
   @@map("d2f_stories")
@@ -407,6 +408,7 @@ model D2fStoryEpisode {
   createdAt DateTime @default(now())
 
   story D2fStory @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  comments D2fStoryComment[]
 
   @@unique([storyId, position])
   @@map("d2f_story_episodes")
@@ -429,3 +431,24 @@ model D2fStoryPurchase {
   @@map("d2f_story_purchases")
 }
 
+
+model D2fStoryComment {
+  id        String   @id @default(cuid())
+  storyId   String
+  episodeId String?
+  parentId  String?
+  name      String
+  phone     String   @default("")
+  content   String
+  likes     Int      @default(0)
+  createdAt DateTime @default(now())
+
+  story   D2fStory          @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  episode D2fStoryEpisode?  @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  parent  D2fStoryComment?  @relation("StoryCommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies D2fStoryComment[] @relation("StoryCommentReplies")
+
+  @@index([storyId])
+  @@index([episodeId])
+  @@map("d2f_story_comments")
+}
