@@ -888,10 +888,14 @@ const createPost = async (req, res) => {
       allowComments = true,
       tags = [],
       metaTitle,
-      metaDescription
+      metaDescription,
+      authors,
+      coAuthors,
+      authorId: bodyAuthorId
     } = req.body;
 
-    const authorId = req.user.id;
+    const coAuthorsArr = Array.isArray(coAuthors) ? coAuthors : (Array.isArray(authors) ? authors : []);
+    const authorId = req.user.role === 'AUTHOR' ? req.user.id : (bodyAuthorId || req.user.id);
     const isAuthorOnly = req.user.role === 'AUTHOR';
     // Authors granted "canPublish" by an admin may release articles directly;
     // everyone else with AUTHOR role is forced to DRAFT.
@@ -916,6 +920,7 @@ const createPost = async (req, res) => {
         publishedAt,
         categoryId: categoryId || null,
         coCategoryIds: coCategoryIds || [],
+        coAuthors: coAuthorsArr,
         isFeatured: isAuthorOnly ? false : isFeatured,
         isPinned: isAuthorOnly ? false : isPinned,
         allowComments,
@@ -998,7 +1003,10 @@ const updatePost = async (req, res) => {
       metaTitle,
       metaDescription,
       adConfig,
-      articlePayment
+      articlePayment,
+      authors,
+      coAuthors,
+      authorId
     } = req.body;
 
     // Check if post exists
@@ -1061,6 +1069,8 @@ const updatePost = async (req, res) => {
         ...(isPremium !== undefined && { isPremium: isAuthorOnly ? false : isPremium }),
         ...(publishedAt !== undefined && { publishedAt }),
         ...(coCategoryIds !== undefined && { coCategoryIds: Array.isArray(coCategoryIds) ? coCategoryIds : [] }),
+        ...((coAuthors !== undefined || authors !== undefined) && { coAuthors: Array.isArray(coAuthors) ? coAuthors : (Array.isArray(authors) ? authors : []) }),
+        ...(authorId !== undefined && authorId && !isAuthorOnly && { authorId }),
         ...(categoryId !== undefined && { categoryId: categoryId || null }),
         ...(isFeatured !== undefined && { isFeatured: isAuthorOnly ? false : isFeatured }),
         ...(isPinned !== undefined && { isPinned: isAuthorOnly ? false : isPinned }),

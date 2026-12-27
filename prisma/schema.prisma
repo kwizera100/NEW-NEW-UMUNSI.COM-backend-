@@ -212,6 +212,7 @@ model Post {
   categoryId  String?
   category    Category? @relation(fields: [categoryId], references: [id])
   coCategoryIds String[]
+  coAuthors     String[]
   premiumPostAccess PremiumPostAccess[]
   comments  Comment[]
 
