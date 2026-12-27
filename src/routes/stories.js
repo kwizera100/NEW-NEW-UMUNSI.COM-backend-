@@ -5,6 +5,7 @@
 // access token + 8-digit receipt code (same scheme as the D2F music sales).
 const express = require('express');
 const crypto = require('crypto');
+const https = require('https');
 const jwt = require('jsonwebtoken');
 const slugify = require('slugify');
 const { PrismaClient } = require('@prisma/client');
@@ -209,6 +210,74 @@ router.post('/public/stories/:id/pay', h(async (req, res) => {
   res.json({ success: true, referenceId, status: 'PENDING', amount: story.priceRwf });
 }));
 
+// Notify admins when a story is unlocked (fire-and-forget).
+const sendStorySaleEmail = async ({ to, subject, text, html }) => {
+  const token = process.env.MAILTRAP_API_TOKEN;
+  const from = process.env.MAILTRAP_SENDER_EMAIL || process.env.SMTP_FROM || process.env.SMTP_USER;
+  if (!token || !from || !to.length) return false;
+  const payload = JSON.stringify({
+    from: { email: from, name: process.env.MAILTRAP_SENDER_NAME || 'Umunsi.com' },
+    to: to.map((email) => ({ email })),
+    subject,
+    text,
+    html,
+    category: 'Story Sale',
+  });
+  const host = process.env.MAILTRAP_API_HOST || 'send.api.mailtrap.io';
+  return new Promise((resolve) => {
+    const req = https.request(
+      { hostname: host, path: '/api/send', method: 'POST', timeout: 10000,
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } },
+      (res) => { res.resume(); res.on('end', () => resolve(res.statusCode < 300)); }
+    );
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.write(payload);
+    req.end();
+  });
+};
+
+const notifyStorySaleAdmin = async (purchase) => {
+  try {
+    const [story, admins] = await Promise.all([
+      prisma.d2fStory.findUnique({ where: { id: purchase.storyId }, select: { title: true, slug: true, priceRwf: true } }),
+      prisma.user.findMany({ where: { role: 'ADMIN', isActive: true }, select: { email: true } }),
+    ]);
+    const to = admins.map((a) => a.email).filter(Boolean);
+    if (!story || !to.length) return;
+    const masked = purchase.msisdn.replace(/^(\d{4})\d+(\d{3})$/, '$1****$2');
+    const receipt = receiptCode(purchase.id);
+    const when = new Date().toLocaleString('en-GB', { timeZone: 'Africa/Kigali' });
+    const subject = `Story unlocked: "${story.title}" — ${purchase.amount} RWF`;
+    const text = [
+      `A reader just paid to unlock a story on Umunsi.com.`,
+      ``,
+      `Story: ${story.title}`,
+      `Link: https://www.umunsi.com/stories/${story.slug}`,
+      `Amount: ${purchase.amount} RWF`,
+      `Phone: ${masked}`,
+      `Receipt code: ${receipt}`,
+      `Time: ${when} (Kigali)`,
+    ].join('\n');
+    const html = `
+      <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;color:#1f2937">
+        <h2 style="color:#059669;margin:0 0 12px">Story sale on Umunsi.com</h2>
+        <p style="margin:0 0 16px;color:#4b5563">A reader just paid to unlock a story.</p>
+        <table style="border-collapse:collapse;font-size:14px">
+          <tr><td style="padding:4px 12px 4px 0;color:#6b7280">Story</td><td style="font-weight:700">${story.title}</td></tr>
+          <tr><td style="padding:4px 12px 4px 0;color:#6b7280">Amount</td><td style="font-weight:700">${purchase.amount} RWF</td></tr>
+          <tr><td style="padding:4px 12px 4px 0;color:#6b7280">Phone</td><td>${masked}</td></tr>
+          <tr><td style="padding:4px 12px 4px 0;color:#6b7280">Receipt code</td><td style="font-family:monospace;font-weight:700">${receipt}</td></tr>
+          <tr><td style="padding:4px 12px 4px 0;color:#6b7280">Time</td><td>${when} (Kigali)</td></tr>
+        </table>
+        <p style="margin-top:16px"><a href="https://www.umunsi.com/stories/${story.slug}" style="color:#059669">Open story</a></p>
+      </div>`;
+    await sendStorySaleEmail({ to, subject, text, html });
+  } catch (e) {
+    console.error('Story sale admin notification failed:', e?.message || e);
+  }
+};
+
 async function settlePurchase(purchase) {
   if (purchase.status !== 'PENDING') return purchase.status;
   let mtn;
@@ -220,12 +289,15 @@ async function settlePurchase(purchase) {
   }
   if (mtn.status === 'SUCCESS') {
     const underpaid = mtn.amount != null && mtn.amount < purchase.amount;
-    await prisma.d2fStoryPurchase.updateMany({
+    const settled = await prisma.d2fStoryPurchase.updateMany({
       where: { id: purchase.id, status: 'PENDING' },
       data: underpaid
         ? { status: 'FAILED', providerTxId: mtn.financialTransactionId }
         : { status: 'SUCCESS', paidAt: new Date(), providerTxId: mtn.financialTransactionId },
     });
+    if (!underpaid && settled.count === 1) {
+      notifyStorySaleAdmin(purchase).catch(() => {});
+    }
   } else if (mtn.status === 'FAILED') {
     await prisma.d2fStoryPurchase.updateMany({ where: { id: purchase.id, status: 'PENDING' }, data: { status: 'FAILED' } });
   } else {
