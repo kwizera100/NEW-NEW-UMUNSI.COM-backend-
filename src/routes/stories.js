@@ -239,11 +239,20 @@ const sendStorySaleEmail = async ({ to, subject, text, html }) => {
 
 const notifyStorySaleAdmin = async (purchase) => {
   try {
-    const [story, admins] = await Promise.all([
-      prisma.d2fStory.findUnique({ where: { id: purchase.storyId }, select: { title: true, slug: true, priceRwf: true } }),
-      prisma.user.findMany({ where: { role: 'ADMIN', isActive: true }, select: { email: true } }),
-    ]);
-    const to = admins.map((a) => a.email).filter(Boolean);
+    const story = await prisma.d2fStory.findUnique({
+      where: { id: purchase.storyId },
+      select: { title: true, slug: true, priceRwf: true, userId: true },
+    });
+    // Notify the story's owner (Stories page admin/writer); fall back to site admins.
+    let to = [];
+    if (story?.userId) {
+      const owner = await prisma.user.findUnique({ where: { id: story.userId }, select: { email: true, isActive: true } });
+      if (owner?.isActive && owner.email) to = [owner.email];
+    }
+    if (!to.length) {
+      const admins = await prisma.user.findMany({ where: { role: 'ADMIN', isActive: true }, select: { email: true } });
+      to = admins.map((a) => a.email).filter(Boolean);
+    }
     if (!story || !to.length) return;
     const masked = purchase.msisdn.replace(/^(\d{4})\d+(\d{3})$/, '$1****$2');
     const receipt = receiptCode(purchase.id);
