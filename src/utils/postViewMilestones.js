@@ -3,7 +3,7 @@ const path = require('path');
 
 const dataFilePath = path.join(__dirname, '../../data/post-view-milestones.json');
 
-const DEFAULT_MILESTONES = [100, 200, 500, 1000, 2000, 5000, 10000, 25000, 50000, 100000];
+const DEFAULT_MILESTONES = [1000];
 
 const parseMilestones = () => {
   const raw = String(process.env.POST_VIEW_MILESTONES || '').trim();

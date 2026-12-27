@@ -203,10 +203,11 @@ const getMailSender = () => {
 };
 
 const getMilestoneRecipientMode = () => {
-  const mode = String(process.env.MILESTONE_RECIPIENT_MODE || 'author_admin').trim().toLowerCase();
+  const mode = String(process.env.MILESTONE_RECIPIENT_MODE || 'author_only').trim().toLowerCase();
   if (['all', 'all_users', 'users'].includes(mode)) return 'all_users';
   if (['selected', 'custom', 'specific'].includes(mode)) return 'selected';
-  return 'author_admin';
+  if (['admin', 'admins', 'author_admin'].includes(mode)) return 'author_admin';
+  return 'author_only';
 };
 
 const getFrontendBaseUrl = () => {
@@ -238,7 +239,7 @@ const notifyPostMilestoneIfNeeded = async (post, views) => {
 
     const recipientMode = getMilestoneRecipientMode();
     const includeAuthorAndAdmins =
-      recipientMode === 'author_admin' || isEnabledFlag(process.env.MILESTONE_INCLUDE_AUTHOR_AND_ADMINS, true);
+      recipientMode === 'author_admin' || isEnabledFlag(process.env.MILESTONE_INCLUDE_AUTHOR_AND_ADMINS, false);
 
     const [author, admins, allUsers] = await Promise.all([
       prisma.user.findUnique({
@@ -275,6 +276,10 @@ const notifyPostMilestoneIfNeeded = async (post, views) => {
     ]);
 
     const recipients = new Set();
+
+    if (recipientMode === 'author_only') {
+      if (author?.isActive && author.email) recipients.add(String(author.email).trim().toLowerCase());
+    }
 
     if (recipientMode === 'selected') {
       const selectedRecipients = parseEmailList(process.env.MILESTONE_SELECTED_RECIPIENTS);
