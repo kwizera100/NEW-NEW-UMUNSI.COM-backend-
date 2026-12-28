@@ -805,10 +805,11 @@ const getPost = async (req, res) => {
       canAccessPremium = isPaidForPost(String(req.query.accessRef), post.id);
     }
     const isLocked = requiresPayment && !canAccessPremium;
+    const teaserSrc = String(safePost.excerpt || String(post.content || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 320);
     const responsePost = isLocked
       ? {
           ...safePost,
-          content: '',
+          content: teaserSrc ? `<p>${teaserSrc}…</p>` : '',
           isLocked: true
         }
       : {
