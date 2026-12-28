@@ -126,7 +126,7 @@ router.get('/public', h(async (req, res) => {
   const stories = await prisma.d2fStory.findMany({
     where: { published: true },
     orderBy: { updatedAt: 'desc' },
-    include: { _count: { select: { episodes: true } }, episodes: { where: { isFree: true }, select: { id: true } } },
+    include: { _count: { select: { episodes: true } }, episodes: { where: { isFree: true, body: { not: '' } }, select: { id: true } } },
   });
   res.json({ success: true, stories: stories.map((s) => storyView({ ...s, freeEps: s.episodes })) });
 }));
@@ -480,6 +480,25 @@ router.delete('/writer/episodes/:id', authenticateToken, h(async (req, res) => {
   if (!ep || ep.story.userId !== req.user.id) throw new HttpError(404, 'Episode not found');
   await prisma.d2fStoryEpisode.delete({ where: { id: ep.id } });
   res.json({ success: true });
+}));
+
+// GET /api/stories/writer/sales — every payment across the writer's stories
+router.get('/writer/sales', authenticateToken, h(async (req, res) => {
+  const stories = await prisma.d2fStory.findMany({
+    where: req.user.role === 'ADMIN' ? {} : { userId: req.user.id },
+    select: { id: true, title: true },
+  });
+  const titles = Object.fromEntries(stories.map((s) => [s.id, s.title]));
+  const purchases = await prisma.d2fStoryPurchase.findMany({
+    where: { status: 'SUCCESS', storyId: { in: stories.map((s) => s.id) } },
+    orderBy: { paidAt: 'desc' },
+    take: 300,
+    select: { id: true, storyId: true, msisdn: true, amount: true, paidAt: true },
+  });
+  res.json({
+    success: true,
+    sales: purchases.map((b) => ({ id: b.id, story: titles[b.storyId] || '', phone: maskMsisdn(b.msisdn), amount: b.amount, paidAt: b.paidAt })),
+  });
 }));
 
 // GET /api/stories/writer/:id/purchases — readers who paid (masked phone)
