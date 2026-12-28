@@ -136,7 +136,7 @@ router.get('/public/story/:slug', h(async (req, res) => {
   const story = await prisma.d2fStory.findUnique({
     where: { slug: String(req.params.slug) },
     include: {
-      episodes: { select: { id: true, position: true, title: true, isFree: true }, orderBy: { position: 'asc' } },
+      episodes: { where: { body: { not: '' } }, select: { id: true, position: true, title: true, isFree: true }, orderBy: { position: 'asc' } },
       _count: { select: { episodes: true } },
     },
   });
