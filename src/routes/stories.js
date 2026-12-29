@@ -446,15 +446,25 @@ router.get('/writer/:id/episodes', authenticateToken, h(async (req, res) => {
 // POST /api/stories/writer/:id/episodes — add episode to own story
 router.post('/writer/:id/episodes', authenticateToken, h(async (req, res) => {
   const story = await ownStory(req, req.params.id);
-  const count = await prisma.d2fStoryEpisode.count({ where: { storyId: story.id } });
-  if (count >= MAX_EPISODES) throw new HttpError(400, `A story can have at most ${MAX_EPISODES} episodes`);
+  const existing = await prisma.d2fStoryEpisode.findMany({ where: { storyId: story.id }, select: { position: true } });
+  if (existing.length >= MAX_EPISODES) throw new HttpError(400, `A story can have at most ${MAX_EPISODES} episodes`);
+  // position: honor the writer's explicit slot, else append after the highest one
+  const reqPos = parseInt(req.body?.position, 10);
+  let position;
+  if (Number.isInteger(reqPos)) {
+    if (reqPos < 1 || reqPos > MAX_EPISODES) throw new HttpError(400, `Episode position must be 1-${MAX_EPISODES}`);
+    if (existing.some((e) => e.position === reqPos)) throw new HttpError(400, `Episode ${reqPos} already exists - edit it instead`);
+    position = reqPos;
+  } else {
+    position = existing.reduce((m, e) => Math.max(m, e.position || 0), 0) + 1;
+  }
   const ep = await prisma.d2fStoryEpisode.create({
     data: {
       storyId: story.id,
-      position: count + 1,
+      position,
       title: str(req.body?.title, 200),
       body: String(req.body?.body || '').slice(0, 200000),
-      isFree: req.body?.isFree !== undefined ? !!req.body.isFree : count === 0,
+      isFree: req.body?.isFree !== undefined ? !!req.body.isFree : existing.length === 0,
     },
   });
   await prisma.d2fStory.update({ where: { id: story.id }, data: { updatedAt: new Date() } });
