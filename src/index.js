@@ -26,6 +26,7 @@ const settingsRoutes = require('./routes/settings');
 const tipsRoutes = require('./routes/tips');
 const d2f = require('./routes/d2f');
 const storiesRoutes = require('./routes/stories');
+const legacyRoutes = require('./routes/legacy');
 const { authenticateToken } = require('./middleware/auth');
 const { startWeeklyNewsScheduler } = require('./utils/weeklyNewsDigest');
 const { DEFAULT_MESSAGE, getMaintenanceState } = require('./utils/maintenance');
@@ -422,6 +423,7 @@ app.post('/api/upload', authenticateToken, mediaCtrl.upload.fields([
   next();
 }, mediaCtrl.uploadMediaFiles);
 app.use('/api/posts', postsRoutes);
+app.use('/api/legacy', legacyRoutes);
 app.use('/api/payments', paymentsRoutes);
 app.use('/api/classifieds', classifiedsRoutes);
 app.use('/api/comments', commentsRoutes);
