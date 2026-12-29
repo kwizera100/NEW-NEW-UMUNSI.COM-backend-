@@ -24,9 +24,10 @@ router.get('/resolve', async (req, res) => {
       .replace(/\.(html?|php|aspx?|feed|amp)$/i, '')
       .replace(/\/+$/, '');
     const slug = raw.split('/').filter(Boolean).pop() || '';
-    if (!slug) return res.redirect(301, `${SITE_URL}/`);
+    if (!slug) return res.status(404).send('Not found');
 
     const cached = cacheGet(slug);
+    if (cached === '__404__') return res.status(404).send('Not found');
     if (cached) return res.redirect(301, cached);
 
     const exact = await prisma.post.findFirst({
@@ -61,9 +62,8 @@ router.get('/resolve', async (req, res) => {
       }
     }
 
-    const dest = `${SITE_URL}/`;
-    cacheSet(slug, dest);
-    return res.redirect(301, dest);
+    cacheSet(slug, '__404__');
+    return res.status(404).send('Not found');
   } catch (e) {
     console.error('legacy resolve error:', e?.message || e);
     return res.redirect(301, `${SITE_URL}/`);
