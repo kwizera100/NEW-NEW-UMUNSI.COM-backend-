@@ -6,6 +6,7 @@ const slugify = require('slugify');
 const https = require('https');
 const nodemailer = require('nodemailer');
 const { incrementDailyViews } = require('../utils/viewStats');
+const { submitPostToIndexNow } = require('../utils/indexNow');
 const {
   getHighestReachedMilestone,
   getLastNotifiedMilestone,
@@ -968,6 +969,9 @@ const createPost = async (req, res) => {
       tags: post.tags ? post.tags.split(',').map(tag => tag.trim()).filter(tag => tag) : []
     };
 
+    // Ping IndexNow so search engines crawl the new article immediately
+    submitPostToIndexNow(post);
+
     // Notify admins when an author submits a draft for review
     if (isAuthorOnly) {
       Promise.resolve()
@@ -1117,6 +1121,9 @@ const updatePost = async (req, res) => {
       ...post,
       tags: post.tags ? post.tags.split(',').map(tag => tag.trim()).filter(tag => tag) : []
     };
+
+    // Re-ping IndexNow on publish/edit (covers slug changes too)
+    submitPostToIndexNow(post);
 
     res.json({
       success: true,
