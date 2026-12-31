@@ -47,6 +47,8 @@ model User {
   reviewedClassifiedAds ClassifiedAd[] @relation("ClassifiedReviewer")
   classifiedBroadcasts ClassifiedBroadcast[] @relation("ClassifiedBroadcastCreator")
 
+  storyWithdrawals D2fStoryWithdrawal[]
+
   @@map("users")
 }
 
@@ -451,4 +453,24 @@ model D2fStoryComment {
   @@index([storyId])
   @@index([episodeId])
   @@map("d2f_story_comments")
+}
+
+model D2fStoryWithdrawal {
+  id           String    @id @default(cuid())
+  userId       String
+  msisdn       String
+  accountName  String
+  amount       Int
+  status       String    @default("PENDING")
+  note         String?
+  requestedAt  DateTime  @default(now())
+  resolvedAt   DateTime?
+  resolvedById String?
+  providerRef  String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, status])
+  @@index([status])
+  @@map("d2f_story_withdrawals")
 }

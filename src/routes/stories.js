@@ -10,6 +10,7 @@ const jwt = require('jsonwebtoken');
 const slugify = require('slugify');
 const { PrismaClient } = require('@prisma/client');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
+const bcrypt = require('bcryptjs');
 const momoService = require('../services/momoService');
 
 const prisma = new PrismaClient();
@@ -507,7 +508,7 @@ router.get('/writer/sales', authenticateToken, h(async (req, res) => {
   });
   res.json({
     success: true,
-    sales: purchases.map((b) => ({ id: b.id, story: titles[b.storyId] || '', phone: maskMsisdn(b.msisdn), amount: b.amount, paidAt: b.paidAt })),
+    sales: purchases.map((b) => ({ id: b.id, story: titles[b.storyId] || '', phone: b.msisdn, amount: b.amount, paidAt: b.paidAt })),
   });
 }));
 
@@ -521,7 +522,7 @@ router.get('/writer/:id/purchases', authenticateToken, h(async (req, res) => {
   });
   res.json({
     success: true,
-    buyers: buyers.map((b) => ({ id: b.id, phone: maskMsisdn(b.msisdn), amount: b.amount, paidAt: b.paidAt })),
+    buyers: buyers.map((b) => ({ id: b.id, phone: b.msisdn, amount: b.amount, paidAt: b.paidAt })),
   });
 }));
 
@@ -751,5 +752,261 @@ router.post('/public/comments/:id/like', h(async (req, res) => {
   res.json({ likes: c.likes });
 }));
 
-module.exports = { router };
+// ---------- writer earnings & withdrawals (writer keeps WRITER_PERCENT of each sale) ----------
+const WRITER_PERCENT = 90;
+const WD_CODE_TTL_MS = 10 * 60 * 1000;
+const WD_MAX_CODE_ATTEMPTS = 5;
+
+// Verification codes live in memory keyed by userId; a restart simply asks for a new code.
+const withdrawChallenges = new Map();
+const maskEmail = (e) => String(e || '').replace(/(.{2}).+(@.*)/, '$1•••$2');
+
+async function writerBalance(db, userId) {
+  const stories = await db.d2fStory.findMany({ where: { userId }, select: { id: true } });
+  const ids = stories.map((s) => s.id);
+  const [sales, held] = await Promise.all([
+    ids.length
+      ? db.d2fStoryPurchase.aggregate({ where: { storyId: { in: ids }, status: 'SUCCESS' }, _sum: { amount: true }, _count: true })
+      : { _sum: { amount: 0 }, _count: 0 },
+    db.d2fStoryWithdrawal.groupBy({ by: ['status'], where: { userId, status: { in: ['PENDING', 'PAID'] } }, _sum: { amount: true } }),
+  ]);
+  const sumOf = (st) => held.find((r) => r.status === st)?._sum.amount || 0;
+  const gross = sales._sum.amount || 0;
+  const net = Math.floor((gross * WRITER_PERCENT) / 100);
+  return {
+    unlocks: sales._count,
+    gross,
+    commission: gross - net,
+    net,
+    pendingWithdrawals: sumOf('PENDING'),
+    paidOut: sumOf('PAID'),
+    available: Math.max(0, net - sumOf('PENDING') - sumOf('PAID')),
+  };
+}
+
+// GET /api/stories/writer/balance — earnings + own payout history
+router.get('/writer/balance', authenticateToken, h(async (req, res) => {
+  const [balance, withdrawals] = await Promise.all([
+    writerBalance(prisma, req.user.id),
+    prisma.d2fStoryWithdrawal.findMany({ where: { userId: req.user.id }, orderBy: { requestedAt: 'desc' }, take: 50 }),
+  ]);
+  res.json({
+    success: true,
+    writerPercent: WRITER_PERCENT,
+    balance,
+    withdrawals: withdrawals.map((w) => ({
+      id: w.id,
+      phone: maskMsisdn(w.msisdn),
+      accountName: w.accountName,
+      amount: w.amount,
+      status: w.status,
+      note: w.note || '',
+      requestedAt: w.requestedAt,
+      resolvedAt: w.resolvedAt,
+    })),
+  });
+}));
+
+// POST /api/stories/writer/withdraw/code — email a 6-digit code for this payout
+router.post('/writer/withdraw/code', authenticateToken, h(async (req, res) => {
+  const msisdn = normalizeMsisdn(req.body?.msisdn);
+  const accountName = str(req.body?.accountName, 80);
+  const amount = Number(req.body?.amount);
+  if (!MTN_RE.test(msisdn) && !AIRTEL_RE.test(msisdn)) throw new HttpError(400, 'Enter a valid MTN (078/079) or Airtel (072/073) number');
+  if (accountName.length < 3) throw new HttpError(400, 'Enter the name registered on the mobile money account');
+  if (!Number.isInteger(amount) || amount < 1) throw new HttpError(400, 'Enter the amount to withdraw');
+  if (!allow(`swcode:${req.user.id}`, 5, 60 * 60 * 1000)) throw new HttpError(429, 'Too many code requests. Try again in an hour.');
+  const balance = await writerBalance(prisma, req.user.id);
+  if (amount > balance.available) throw new HttpError(400, `You can withdraw up to ${balance.available} RWF`);
+  if (!req.user.email) throw new HttpError(400, 'Your account has no email address. Ask Umunsi support to add one.');
+
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  withdrawChallenges.set(req.user.id, {
+    hash: await bcrypt.hash(code, 10),
+    msisdn,
+    accountName,
+    amount,
+    expiresAt: Date.now() + WD_CODE_TTL_MS,
+    attempts: 0,
+  });
+  const sent = await sendStorySaleEmail({
+    to: [req.user.email],
+    subject: `Umunsi stories withdrawal code: ${code}`,
+    text: `Your verification code for a ${amount} RWF withdrawal to ${msisdn} (${accountName}) is: ${code}\nIt expires in 10 minutes. If this was not you, ignore this email.`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#1f2937">
+      <h2 style="color:#059669;margin:0 0 12px">Withdrawal verification</h2>
+      <p style="font-size:32px;font-weight:800;letter-spacing:6px;margin:16px 0">${code}</p>
+      <p style="color:#4b5563;font-size:14px">For a ${amount} RWF withdrawal to ${msisdn} (${accountName}). Expires in 10 minutes. If this was not you, ignore this email.</p>
+    </div>`,
+  });
+  if (!sent) {
+    withdrawChallenges.delete(req.user.id);
+    throw new HttpError(502, 'Could not send the verification email. Try again later.');
+  }
+  res.json({ success: true, sentTo: maskEmail(req.user.email) });
+}));
+
+// POST /api/stories/writer/withdraw — code verified; payout goes to MTN right away,
+// Airtel (and any MTN failure) falls back to the admin payout queue so the
+// request is never lost. A PENDING row holds the amount inside one transaction.
+router.post('/writer/withdraw', authenticateToken, h(async (req, res) => {
+  const ch = withdrawChallenges.get(req.user.id);
+  if (!ch || ch.expiresAt < Date.now()) {
+    withdrawChallenges.delete(req.user.id);
+    throw new HttpError(400, 'Get a verification code first.', 'NO_CODE');
+  }
+  const ok = await bcrypt.compare(String(req.body?.code || ''), ch.hash);
+  if (!ok) {
+    ch.attempts += 1;
+    if (ch.attempts >= WD_MAX_CODE_ATTEMPTS) withdrawChallenges.delete(req.user.id);
+    throw new HttpError(403, 'Wrong verification code', 'WRONG_CODE');
+  }
+  if (!allow(`swd:${req.user.id}`, 10, 60 * 60 * 1000)) throw new HttpError(429, 'Too many withdrawal attempts. Try again later.');
+
+  const withdrawal = await prisma.$transaction(async (tx) => {
+    // Lock the writer's row so two requests cannot spend the same balance.
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${req.user.id} FOR UPDATE`;
+    const balance = await writerBalance(tx, req.user.id);
+    if (ch.amount > balance.available) throw new HttpError(400, `You can withdraw up to ${balance.available} RWF`);
+    return tx.d2fStoryWithdrawal.create({
+      data: { userId: req.user.id, msisdn: ch.msisdn, accountName: ch.accountName, amount: ch.amount, status: 'PENDING' },
+    });
+  });
+  withdrawChallenges.delete(req.user.id);
+
+  let payout = { status: 'QUEUED', message: 'Payout request received - it will be processed shortly.' };
+  if (MTN_RE.test(withdrawal.msisdn)) {
+    try {
+      payout = await disburseStoryWithdrawal(withdrawal.id);
+    } catch (error) {
+      console.error('Story auto payout failed:', error.message);
+      await prisma.d2fStoryWithdrawal.update({
+        where: { id: withdrawal.id },
+        data: { note: `Auto payout error - needs manual pay: ${String(error.message).slice(0, 200)}` },
+      });
+      payout = { status: 'QUEUED', message: 'Payout queued - it will be processed shortly.' };
+    }
+  }
+  res.status(201).json({ success: true, withdrawalId: withdrawal.id, payout: payout.status, message: payout.message });
+}));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Sends a withdrawal to MTN MoMo and waits a few seconds for the final answer.
+// In-flight transfers are settled later by the scheduler.
+async function disburseStoryWithdrawal(withdrawalId) {
+  const withdrawal = await prisma.d2fStoryWithdrawal.findUnique({ where: { id: withdrawalId } });
+  if (!withdrawal || withdrawal.status !== 'PENDING') return { status: 'QUEUED' };
+
+  const referenceId = momoService.generateReferenceId();
+  await momoService.disburse({
+    referenceId,
+    amount: withdrawal.amount,
+    msisdn: withdrawal.msisdn,
+    externalId: withdrawal.id,
+    payerMessage: 'Umunsi stories - writer payout',
+    payeeNote: 'Umunsi.com story earnings',
+  });
+  await prisma.d2fStoryWithdrawal.update({ where: { id: withdrawal.id }, data: { providerRef: referenceId } });
+
+  for (let i = 0; i < 4; i += 1) {
+    await sleep(4000);
+    const st = await momoService.checkTransferStatus(referenceId);
+    if (st.status === 'SUCCESS') {
+      await prisma.d2fStoryWithdrawal.update({
+        where: { id: withdrawal.id },
+        data: { status: 'PAID', resolvedAt: new Date(), note: 'Paid automatically via MTN MoMo' },
+      });
+      return { status: 'PAID', message: `Paid! ${withdrawal.amount} RWF was sent to ${withdrawal.msisdn}` };
+    }
+    if (st.status === 'FAILED') {
+      const reason = st.reason ? JSON.stringify(st.reason).slice(0, 200) : 'rejected by MTN';
+      await prisma.d2fStoryWithdrawal.update({
+        where: { id: withdrawal.id },
+        data: { status: 'REJECTED', resolvedAt: new Date(), note: `MoMo payout failed: ${reason}` },
+      });
+      return { status: 'FAILED', message: 'The payout was rejected by MTN. Check the MoMo number and name, then try again.' };
+    }
+  }
+  return { status: 'PENDING', message: 'Payout is being processed by MTN - check your phone shortly.' };
+}
+
+// ---------- admin payout queue ----------
+
+// GET /api/stories/admin/withdrawals — all payout requests (full numbers)
+router.get('/admin/withdrawals', authenticateToken, requireAdmin, h(async (req, res) => {
+  const withdrawals = await prisma.d2fStoryWithdrawal.findMany({
+    orderBy: { requestedAt: 'desc' },
+    take: 300,
+    include: { user: { select: { firstName: true, lastName: true, username: true, email: true } } },
+  });
+  res.json({ success: true, withdrawals });
+}));
+
+// PUT /api/stories/admin/withdrawals/:id — mark paid manually, or reject (releases the held balance)
+router.put('/admin/withdrawals/:id', authenticateToken, requireAdmin, h(async (req, res) => {
+  const status = String(req.body?.status || '');
+  if (!['PAID', 'REJECTED'].includes(status)) throw new HttpError(400, 'status must be PAID or REJECTED');
+  const result = await prisma.d2fStoryWithdrawal.updateMany({
+    where: { id: req.params.id, status: 'PENDING' },
+    data: { status, note: str(req.body?.note, 300) || null, resolvedAt: new Date(), resolvedById: req.user.id },
+  });
+  if (!result.count) throw new HttpError(409, 'This withdrawal was already handled');
+  res.json({ success: true });
+}));
+
+// PUT /api/stories/admin/withdrawals/:id/pay — retry the MoMo payout for a queued request
+router.put('/admin/withdrawals/:id/pay', authenticateToken, requireAdmin, h(async (req, res) => {
+  const withdrawal = await prisma.d2fStoryWithdrawal.findUnique({ where: { id: req.params.id } });
+  if (!withdrawal) throw new HttpError(404, 'Withdrawal not found');
+  if (withdrawal.status !== 'PENDING') throw new HttpError(409, 'This withdrawal was already handled');
+  if (!MTN_RE.test(withdrawal.msisdn)) throw new HttpError(400, 'This is an Airtel number - pay it from the Airtel merchant line, then use "Mark as Paid"');
+  const payout = await disburseStoryWithdrawal(withdrawal.id);
+  res.json({ success: true, payout: payout.status, message: payout.message });
+}));
+
+// ---------- background job ----------
+// Settles abandoned payment prompts and in-flight payouts every 10 minutes.
+let storiesSchedulerStarted = false;
+async function runStoriesJob() {
+  const day = 24 * 60 * 60 * 1000;
+  const pending = await prisma.d2fStoryPurchase.findMany({
+    where: { status: 'PENDING', createdAt: { lte: new Date(Date.now() - 2 * 60 * 1000) } },
+    orderBy: { createdAt: 'asc' },
+    take: 100,
+  });
+  for (const purchase of pending) {
+    const status = await settlePurchase(purchase);
+    if (status === 'PENDING' && Date.now() - new Date(purchase.createdAt).getTime() > day) {
+      await prisma.d2fStoryPurchase.updateMany({ where: { id: purchase.id, status: 'PENDING' }, data: { status: 'FAILED' } });
+    }
+  }
+  const inFlight = await prisma.d2fStoryWithdrawal.findMany({
+    where: { status: 'PENDING', providerRef: { not: null } },
+    take: 50,
+  });
+  for (const w of inFlight) {
+    try {
+      const st = await momoService.checkTransferStatus(w.providerRef);
+      if (st.status === 'SUCCESS') {
+        await prisma.d2fStoryWithdrawal.update({ where: { id: w.id }, data: { status: 'PAID', resolvedAt: new Date(), note: 'Paid automatically via MTN MoMo' } });
+      } else if (st.status === 'FAILED') {
+        const reason = st.reason ? JSON.stringify(st.reason).slice(0, 200) : 'rejected by MTN';
+        await prisma.d2fStoryWithdrawal.update({ where: { id: w.id }, data: { status: 'REJECTED', resolvedAt: new Date(), note: `MoMo payout failed: ${reason}` } });
+      }
+    } catch (error) {
+      console.error(`Stories: withdrawal settle failed for ${w.id}:`, error.message);
+    }
+  }
+}
+
+function startStoriesScheduler() {
+  if (storiesSchedulerStarted || !SECRET) return;
+  storiesSchedulerStarted = true;
+  const tick = () => runStoriesJob().catch((error) => console.error('Stories job failed:', error.message));
+  setTimeout(tick, 90 * 1000).unref();
+  setInterval(tick, 10 * 60 * 1000).unref();
+}
+
+module.exports = { router, startStoriesScheduler };
 

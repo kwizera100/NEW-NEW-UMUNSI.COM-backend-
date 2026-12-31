@@ -549,6 +549,7 @@ async function startServer() {
           console.log(`🔗 Health check: http://localhost:${port}/api/health`);
           startWeeklyNewsScheduler();
           d2f.startD2fScheduler();
+          if (storiesRoutes.startStoriesScheduler) storiesRoutes.startStoriesScheduler();
           resolve(server);
         });
         
