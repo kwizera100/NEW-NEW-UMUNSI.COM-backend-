@@ -1,4 +1,5 @@
 const express = require('express');
+const sharp = require('sharp');
 const fs = require('fs');
 const path = require('path');
 const cors = require('cors');
@@ -288,6 +289,29 @@ const uploadsStaticMiddleware = [
     res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
     res.header('Access-Control-Allow-Credentials', 'true');
     next();
+  },
+  // Brand watermark — every /uploads/media image is stamped with the Umunsi
+  // "U" mark (baked into the bytes so downloads keep it; cached in uploads/_wm).
+  async function umunsiImageWatermark(req, res, next) {
+    const m = req.path.match(/^\/media\/([^/]+\.(?:jpe?g|png|webp))$/i);
+    if (!m) return next();
+    const src = path.join(uploadsPath, 'media', m[1]);
+    if (!fs.existsSync(src)) return next();
+    const cacheDir = path.join(uploadsPath, '_wm');
+    const out = path.join(cacheDir, m[1]);
+    try {
+      if (!fs.existsSync(out) || fs.statSync(out).mtimeMs < fs.statSync(src).mtimeMs) {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        const meta = await sharp(src).metadata();
+        const lw = Math.max(70, Math.round((meta.width || 800) * 0.30));
+        const logo = await sharp('/root/umunsi-u-wm.png').resize({ width: lw }).toBuffer();
+        await sharp(src).composite([{ input: logo, gravity: 'center' }]).toFile(out + '.tmp');
+        fs.renameSync(out + '.tmp', out);
+      }
+      return res.sendFile(out);
+    } catch (e) {
+      return next(); // fall back to the unstamped file on any error
+    }
   },
   express.static(uploadsPath, {
     fallthrough: false,
