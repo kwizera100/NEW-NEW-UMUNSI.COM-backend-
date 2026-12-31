@@ -294,7 +294,7 @@ const uploadsStaticMiddleware = [
   // "U" mark (baked into the bytes so downloads keep it; cached in uploads/_wm).
   async function umunsiImageWatermark(req, res, next) {
     const m = req.path.match(/^\/media\/([^/]+\.(?:jpe?g|png|webp))$/i);
-    if (!m) return next();
+    if (!m || req.query.clean === '1') return next();
     const src = path.join(uploadsPath, 'media', m[1]);
     if (!fs.existsSync(src)) return next();
     const cacheDir = path.join(uploadsPath, '_wm');
