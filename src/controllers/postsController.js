@@ -1051,7 +1051,10 @@ const updatePost = async (req, res) => {
       });
     }
 
-    const nextStatus = status;
+    let nextStatus = status;
+    // Once published, an article never silently returns to draft — draft is
+    // only for articles that were never published.
+    if (existingPost.status === 'PUBLISHED' && nextStatus === 'DRAFT') nextStatus = 'PUBLISHED';
 
     // Generate new slug if title changed
     let slug = existingPost.slug;
